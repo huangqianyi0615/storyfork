@@ -1,0 +1,36 @@
+{
+    "name": "StoryFork · 开源穿书阅读器",
+    "short_name": "StoryFork",
+    "start_url": ".",
+    "scope": ".",
+    "display": "standalone",
+    "background_color": "#F7F4EE",
+    "theme_color": "#C25127",
+    "description": "读到不爽，随时穿书改剧情——开源本地优先沉浸式互动小说阅读器",
+    "orientation": "portrait-primary",
+    "prefer_related_applications": false,
+    "icons": [
+        {
+            "src": "icons/Icon-192.png",
+            "sizes": "192x192",
+            "type": "image/png"
+        },
+        {
+            "src": "icons/Icon-512.png",
+            "sizes": "512x512",
+            "type": "image/png"
+        },
+        {
+            "src": "icons/Icon-maskable-192.png",
+            "sizes": "192x192",
+            "type": "image/png",
+            "purpose": "maskable"
+        },
+        {
+            "src": "icons/Icon-maskable-512.png",
+            "sizes": "512x512",
+            "type": "image/png",
+            "purpose": "maskable"
+        }
+    ]
+}
