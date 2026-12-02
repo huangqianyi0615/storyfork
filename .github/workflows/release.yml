@@ -1,0 +1,358 @@
+name: Release Native Builds
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag name (e.g. v1.1.0; defaults to v<version> from pubspec.yaml)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Verify & Prepare Release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve_tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.50.1'
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Analyze
+        run: flutter analyze --no-fatal-infos
+
+      - name: Run tests
+        run: flutter test
+
+      - name: Resolve release tag
+        id: resolve_tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag_name }}
+        run: |
+          set -euo pipefail
+          TAG="$(printf '%s' "${INPUT_TAG}" | tr -d '[:space:]')"
+          if [ -z "${TAG}" ]; then
+            if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+              TAG="${GITHUB_REF_NAME}"
+            else
+              RAW_VERSION="$(awk '/^version:[[:space:]]*/ { print $2; exit }' pubspec.yaml | tr -d '\r\n')"
+              BASE_VERSION="${RAW_VERSION%%+*}"
+              if [ -z "${BASE_VERSION}" ]; then
+                echo "Failed to parse version from pubspec.yaml" >&2
+                exit 1
+              fi
+              TAG="v${BASE_VERSION}"
+            fi
+          fi
+          echo "Resolved release tag: ${TAG}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Ensure GitHub Release exists
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.resolve_tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "Release ${RELEASE_TAG} already exists."
+          else
+            cat <<'EOF' > /tmp/release_notes.tmpl
+          ## StoryFork __TAG__
+
+          Native builds for Windows, macOS, Linux, and Android, along with SHA-256 checksums.
+
+          ### Downloads
+          - **Windows (x64)**: `StoryFork-__TAG__-windows-x64.zip` — extract and run `StoryFork/storyfork.exe`
+          - **macOS**: `StoryFork-__TAG__-macos.dmg` or `StoryFork-__TAG__-macos.zip`
+          - **Linux (x64)**: `StoryFork-__TAG__-linux-x64.tar.gz` — extract and run `./StoryFork/storyfork`
+          - **Android**: `StoryFork-__TAG__-android-universal.apk`
+
+          > Note: Desktop builds are currently unsigned. On macOS, if Gatekeeper warns about an unidentified developer, right-click the app and select **Open**.
+          EOF
+            sed "s|__TAG__|${RELEASE_TAG}|g" /tmp/release_notes.tmpl > /tmp/release_notes.md
+            gh release create "${RELEASE_TAG}" \
+              --target "${GITHUB_SHA}" \
+              --title "StoryFork ${RELEASE_TAG}" \
+              --notes-file /tmp/release_notes.md
+          fi
+
+  build-windows:
+    name: Build Windows (x64)
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.50.1'
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Windows release
+        run: flutter build windows --release
+
+      - name: Package and upload Windows archive
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_TAG
+          $releaseDir = 'build\windows\x64\runner\Release'
+          if (-not (Test-Path "$releaseDir\storyfork.exe")) {
+            throw "Expected Windows executable not found at $releaseDir\storyfork.exe"
+          }
+
+          $stageAppDir = 'dist\stage\StoryFork'
+          if (Test-Path 'dist') {
+            Remove-Item -Recurse -Force 'dist'
+          }
+          New-Item -ItemType Directory -Force -Path $stageAppDir | Out-Null
+          Copy-Item -Path "$releaseDir\*" -Destination $stageAppDir -Recurse -Force
+
+          $zipName = "StoryFork-$tag-windows-x64.zip"
+          $zipPath = Join-Path 'dist' $zipName
+          Compress-Archive -Path $stageAppDir -DestinationPath $zipPath -Force
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaPath = Join-Path (Get-Location) "$zipPath.sha256"
+          [System.IO.File]::WriteAllText($shaPath, "$hash  $zipName`n", [System.Text.UTF8Encoding]::new($false))
+          Get-Content $shaPath
+
+          $uploaded = $false
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            gh release upload $tag $zipPath "$zipPath.sha256" --clobber
+            if ($LASTEXITCODE -eq 0) {
+              $uploaded = $true
+              break
+            }
+            Write-Warning "gh release upload failed on attempt $attempt, retrying..."
+            Start-Sleep -Seconds 5
+          }
+          if (-not $uploaded) {
+            throw 'Failed to upload Windows release assets after 3 attempts'
+          }
+
+  build-macos:
+    name: Build macOS
+    needs: verify
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.50.1'
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build macOS release
+        run: flutter build macos --release
+
+      - name: Package and upload macOS archives
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apps=(build/macos/Build/Products/Release/*.app)
+          if [ "${#apps[@]}" -ne 1 ]; then
+            echo "Expected exactly 1 .app bundle, found ${#apps[@]}: ${apps[*]}" >&2
+            ls -la build/macos/Build/Products/Release || true
+            exit 1
+          fi
+          APP_PATH="${apps[0]}"
+          APP_NAME="$(basename "${APP_PATH}")"
+          echo "Packaging macOS app bundle: ${APP_PATH}"
+
+          rm -rf dist dmg_stage
+          mkdir -p dist dmg_stage
+
+          ZIP_NAME="StoryFork-${RELEASE_TAG}-macos.zip"
+          DMG_NAME="StoryFork-${RELEASE_TAG}-macos.dmg"
+
+          ditto -c -k --sequesterRsrc --keepParent "${APP_PATH}" "dist/${ZIP_NAME}"
+
+          ditto "${APP_PATH}" "dmg_stage/${APP_NAME}"
+          ln -s /Applications "dmg_stage/Applications"
+
+          dmg_ok=0
+          for attempt in 1 2 3; do
+            rm -f "dist/${DMG_NAME}"
+            if hdiutil create -volname "StoryFork" -srcfolder dmg_stage -ov -format UDZO "dist/${DMG_NAME}"; then
+              dmg_ok=1
+              break
+            fi
+            echo "hdiutil create failed on attempt ${attempt}, retrying in 5s..." >&2
+            sleep 5
+          done
+          if [ "${dmg_ok}" -ne 1 ]; then
+            echo "Failed to create DMG after 3 attempts" >&2
+            exit 1
+          fi
+
+          (cd dist && shasum -a 256 "${ZIP_NAME}" > "${ZIP_NAME}.sha256")
+          (cd dist && shasum -a 256 "${DMG_NAME}" > "${DMG_NAME}.sha256")
+          cat "dist/${ZIP_NAME}.sha256" "dist/${DMG_NAME}.sha256"
+
+          for attempt in 1 2 3; do
+            if gh release upload "${RELEASE_TAG}" \
+              "dist/${ZIP_NAME}" \
+              "dist/${ZIP_NAME}.sha256" \
+              "dist/${DMG_NAME}" \
+              "dist/${DMG_NAME}.sha256" \
+              --clobber; then
+              break
+            fi
+            if [ "${attempt}" -eq 3 ]; then
+              echo "Failed to upload macOS release assets after 3 attempts" >&2
+              exit 1
+            fi
+            sleep 5
+          done
+
+  build-linux:
+    name: Build Linux (x64)
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.50.1'
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Linux release
+        run: flutter build linux --release
+
+      - name: Package and upload Linux archive
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="build/linux/x64/release/bundle"
+          if [ ! -x "${BUNDLE_DIR}/storyfork" ]; then
+            echo "Expected Linux executable not found at ${BUNDLE_DIR}/storyfork" >&2
+            ls -la "${BUNDLE_DIR}" || true
+            exit 1
+          fi
+
+          rm -rf dist
+          mkdir -p dist/stage/StoryFork
+          cp -a "${BUNDLE_DIR}/." dist/stage/StoryFork/
+
+          TAR_NAME="StoryFork-${RELEASE_TAG}-linux-x64.tar.gz"
+          tar -czf "dist/${TAR_NAME}" -C dist/stage StoryFork
+          (cd dist && sha256sum "${TAR_NAME}" > "${TAR_NAME}.sha256")
+          cat "dist/${TAR_NAME}.sha256"
+
+          for attempt in 1 2 3; do
+            if gh release upload "${RELEASE_TAG}" \
+              "dist/${TAR_NAME}" \
+              "dist/${TAR_NAME}.sha256" \
+              --clobber; then
+              break
+            fi
+            if [ "${attempt}" -eq 3 ]; then
+              echo "Failed to upload Linux release assets after 3 attempts" >&2
+              exit 1
+            fi
+            sleep 5
+          done
+
+  build-android:
+    name: Build Android (Universal APK)
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.50.1'
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Android APK
+        run: flutter build apk --release
+
+      - name: Package and upload Android APK
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          APK_SRC="build/app/outputs/flutter-apk/app-release.apk"
+          if [ ! -f "${APK_SRC}" ]; then
+            echo "Expected APK not found at ${APK_SRC}" >&2
+            ls -la build/app/outputs/flutter-apk || true
+            exit 1
+          fi
+
+          rm -rf dist
+          mkdir -p dist
+          APK_NAME="StoryFork-${RELEASE_TAG}-android-universal.apk"
+          cp "${APK_SRC}" "dist/${APK_NAME}"
+          (cd dist && sha256sum "${APK_NAME}" > "${APK_NAME}.sha256")
+          cat "dist/${APK_NAME}.sha256"
+
+          for attempt in 1 2 3; do
+            if gh release upload "${RELEASE_TAG}" \
+              "dist/${APK_NAME}" \
+              "dist/${APK_NAME}.sha256" \
+              --clobber; then
+              break
+            fi
+            if [ "${attempt}" -eq 3 ]; then
+              echo "Failed to upload Android release assets after 3 attempts" >&2
+              exit 1
+            fi
+            sleep 5
+          done
